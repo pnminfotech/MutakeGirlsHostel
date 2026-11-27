@@ -1,8 +1,10 @@
 // controllers/formController.js
 const mongoose = require("mongoose");
 const Form = require("../models/formModels");
+const Room = require("../models/Room");
 const Archive = require("../models/archiveSchema");
 const DuplicateForm = require("../models/DuplicateForm");
+const DeletedTenant = require("../models/DeletedTenant");
 const cron = require("node-cron");
 const Counter = require("../models/counterModel");
 const { normalizeFirstRentCycle } = require("../routes/_helpers/firstRentCycle");
@@ -525,18 +527,17 @@ const deleteForm = async (req, res) => {
       return res.status(404).json({ message: "Form not found" });
     }
 
-    const duplicateForm = new DuplicateForm({
-      originalFormId: formToDelete._id,
-      formData: formToDelete,
-      deletedAt: Date.now(),
+    const deletedTenant = await DeletedTenant.create({
+      originalTenantId: formToDelete._id,
+      tenantData: formToDelete.toObject(),
+      deletionReason: "manual",
     });
-
-    await duplicateForm.save();
     await Form.findByIdAndDelete(id);
 
-    res
-      .status(200)
-      .json({ message: "Form deleted and saved as a duplicate successfully" });
+    res.status(200).json({
+      message: "Tenant moved to deleted tenants",
+      deletedTenantId: deletedTenant._id,
+    });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -598,8 +599,11 @@ const checkAndArchiveLeaves = async () => {
 setInterval(checkAndArchiveLeaves, 24 * 60 * 60 * 1000);
 
 const archiveAndDeleteForm = async (form) => {
-  const archivedData = new Archive({ ...form._doc });
-  await archivedData.save();
+  await DeletedTenant.create({
+    originalTenantId: form._id,
+    tenantData: form.toObject(),
+    deletionReason: "leave-date-expired",
+  });
   await Form.findByIdAndDelete(form._id);
 };
 
@@ -675,6 +679,98 @@ const getArchivedForms = async (req, res) => {
     res.status(500).json({
       message: "Error fetching archived forms: " + error.message,
     });
+  }
+};
+
+const getDeletedTenants = async (_req, res) => {
+  try {
+    const records = await DeletedTenant.find().sort({ deletedAt: -1 }).lean();
+    res.json(records.map((record) => ({
+      ...record.tenantData,
+      _id: String(record._id),
+      originalTenantId: String(record.originalTenantId),
+      deletedAt: record.deletedAt,
+      deletionReason: record.deletionReason,
+    })));
+  } catch (error) {
+    res.status(500).json({ message: "Failed to fetch deleted tenants", error: error.message });
+  }
+};
+
+const restoreDeletedTenant = async (req, res) => {
+  const { id } = req.body || {};
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ message: "Valid deleted tenant id is required" });
+  }
+
+  try {
+    const deletedRecord = await DeletedTenant.findById(id);
+    if (!deletedRecord) return res.status(404).json({ message: "Deleted tenant not found" });
+
+    const tenantData = deletedRecord.tenantData?.toObject
+      ? deletedRecord.tenantData.toObject()
+      : { ...(deletedRecord.tenantData || {}) };
+    tenantData._id = deletedRecord.originalTenantId;
+    delete tenantData.__v;
+
+    if (await Form.exists({ _id: deletedRecord.originalTenantId })) {
+      return res.status(409).json({ message: "This tenant is already active" });
+    }
+
+    const roomNo = String(tenantData.roomNo || "").trim();
+    const bedNo = String(tenantData.bedNo || "").trim();
+    const tenantRoomId = tenantData.roomId?._id || tenantData.roomId;
+    const room = (tenantRoomId && mongoose.Types.ObjectId.isValid(String(tenantRoomId))
+      ? await Room.findById(tenantRoomId).lean()
+      : null) || await Room.findOne({
+      roomNo,
+      ...(tenantData.category ? { category: String(tenantData.category).trim() } : {}),
+    }).lean();
+    const propertyType = String(room?.propertyType || tenantData.propertyType || "bed").toLowerCase();
+
+    if (roomNo) {
+      const candidates = await Form.find({
+        roomNo,
+        _id: { $ne: deletedRecord.originalTenantId },
+      }).select("_id name roomNo bedNo roomId category leaveDate").lean();
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const activeCandidates = candidates.filter((candidate) => {
+        if (!candidate.leaveDate) return true;
+        const leaveDate = new Date(candidate.leaveDate);
+        if (Number.isNaN(leaveDate.getTime())) return true;
+        leaveDate.setHours(0, 0, 0, 0);
+        return leaveDate > today;
+      });
+      const occupant = activeCandidates.find((candidate) => {
+        const sameRoomId = tenantRoomId && candidate.roomId &&
+          String(candidate.roomId?._id || candidate.roomId) === String(tenantRoomId);
+        const sameCategory = !tenantData.category || !candidate.category ||
+          String(candidate.category).trim().toLowerCase() === String(tenantData.category).trim().toLowerCase();
+        if (propertyType === "bed") {
+          return String(candidate.bedNo || "").trim() === bedNo;
+        }
+        return sameRoomId || sameCategory;
+      });
+
+      if (occupant) {
+        const unit = propertyType === "bed"
+          ? `Room ${roomNo}, Bed ${bedNo}`
+          : `${propertyType === "shop" ? "Shop" : "Room"} ${roomNo}`;
+        return res.status(409).json({
+          code: "ASSIGNMENT_OCCUPIED",
+          message: `Cannot restore ${tenantData.name || "this tenant"} to ${unit}: it is currently assigned to ${occupant.name || "another tenant"}. Move that tenant or free the ${propertyType === "bed" ? "bed" : "unit"}, then try restoring again.`,
+          occupant: { id: occupant._id, name: occupant.name, roomNo: occupant.roomNo, bedNo: occupant.bedNo },
+        });
+      }
+    }
+
+    const restoredTenant = await Form.create(tenantData);
+    await DeletedTenant.findByIdAndDelete(deletedRecord._id);
+    return res.json({ message: "Tenant restored", form: restoredTenant });
+  } catch (error) {
+    console.error("restoreDeletedTenant error:", error);
+    return res.status(500).json({ message: "Failed to restore tenant", error: error.message });
   }
 };
 
@@ -855,6 +951,8 @@ module.exports = {
   checkAndArchiveLeaves,
   updateProfile,
   getArchivedForms,
+  getDeletedTenants,
+  restoreDeletedTenant,
   saveLeaveDate,
   restoreForm,
   archiveForm,

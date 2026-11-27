@@ -16,6 +16,8 @@ const {
   updateFormById,
   updateProfile,
   getArchivedForms,
+  getDeletedTenants,
+  restoreDeletedTenant,
   saveLeaveDate,
   restoreForm,
   archiveForm,
@@ -67,6 +69,8 @@ router.get("/forms", getForms);
 router.post("/leave", processLeave);
 
 router.get("/forms/archived", getArchivedForms);
+router.get("/forms/deleted", getDeletedTenants);
+router.post("/forms/deleted/restore", restoreDeletedTenant);
 router.get("/form/:id", getFormById);
 // ✅ UPDATE full form record (tenant intake update)
 // router.patch("/forms/:id", updateFormById);
